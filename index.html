@@ -1,0 +1,1332 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>수시 전형 사정 자동화 시스템 | 입학관리팀</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/tailwindcss/2.2.19/tailwind.min.css" rel="stylesheet">
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;700;900&display=swap');
+    * { font-family: 'Noto Sans KR', sans-serif; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #f1f5f9; }
+    ::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 3px; }
+    .drop-active { border-color: #3b82f6 !important; background: #eff6ff !important; }
+    .step-btn-active { border-left: 4px solid #2563eb; background: #eff6ff; }
+    .fade-in { animation: fadeIn 0.3s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .spin { animation: spin 1s linear infinite; }
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    .pulse { animation: pulse 2s infinite; }
+    @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.5; } }
+    tr:hover td { background: #f8fafc; }
+    .tag { display:inline-block; padding:1px 8px; border-radius:9999px; font-size:11px; font-weight:600; }
+    .progress-bar { transition: width 0.5s ease; }
+  </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useCallback, useRef, useEffect } = React;
+
+/* ════════════════════════════════════════════════════════
+   단계 정의
+════════════════════════════════════════════════════════ */
+const STEPS = [
+  {
+    id: 1, icon: "📥", title: "원시 데이터 수령",
+    subtitle: "출결 & 교과 성적 원본 데이터 확인",
+    folder: "01_전형별 교과 성적 산출 내역",
+    desc: "입학 시스템에서 내려받은 원시 데이터 파일을 업로드하면, 수험번호·성명·모집단위 등 필수 컬럼 존재 여부와 전체 지원자 수를 자동으로 확인합니다.",
+    files: [
+      { name: "(수시)출결성적리스트.xlsx", desc: "결석·지각·조퇴 일수 → 출결 배점 계산용", required: true },
+      { name: "반영과목석차등급리스트.xlsx", desc: "교과 석차등급 → 교과 배점 계산용", required: true },
+      { name: "전형제외자.xlsx", desc: "부적격·서류미제출·불참자 명단", required: false },
+    ],
+    validateMode: "preview",
+    requiredCols: ["수험번호", "성명"],
+  },
+  {
+    id: 2, icon: "📊", title: "평균 부여 대상자",
+    subtitle: "검정고시·외국고교 등 특수 케이스",
+    folder: "02_평균 부여 대상자",
+    desc: "학생부 성적 산출이 불가한 학생(검정고시 출신, 외국고교 등)에게 모집단위 평균 성적을 부여한 결과 파일입니다. 구분 코드(A/C)별 인원을 확인하세요.",
+    files: [
+      { name: "모집단위별평균성적산출.xlsx", desc: "평균 부여 대상자 목록 및 적용 성적", required: true },
+    ],
+    validateMode: "preview",
+    requiredCols: ["수험번호", "성명", "모집단위", "구분"],
+  },
+  {
+    id: 3, icon: "📝", title: "자체고사 점수 입력",
+    subtitle: "실기·면접·서류 점수 검증",
+    folder: "03_자체고사 성적(실기, 면접, 서류)",
+    desc: "대학 자체 시험(실기·면접·서류심사) 점수를 시스템에서 내려받아 검증합니다. 검증 열이 모두 TRUE인지 자동으로 확인하고, 불일치 학생을 즉시 표시합니다.",
+    files: [
+      { name: "서류점수 검증_학생부종합점수.xlsx", desc: "잠재역량 전형 서류 점수", required: false },
+      { name: "면접점수 검증_의예과.xlsx", desc: "의예과 면접 점수", required: false },
+      { name: "면접점수 검증_특기자,경기실적.xlsx", desc: "특기자·경기실적 면접 점수", required: false },
+      { name: "실기점수 검증_디자인,예술,스포츠.xlsx", desc: "예체능 실기 점수", required: false },
+    ],
+    validateMode: "verify",
+  },
+  {
+    id: 4, icon: "🧮", title: "전형별 총점 산출",
+    subtitle: "전형 유형별 점수 계산 결과 확인",
+    folder: "04_전형사정",
+    desc: "전형별 교과+진로+출결+학폭감점 합산 총점 파일입니다. 검증 열(TRUE/FALSE)을 자동 스캔하여 오류 학생을 즉시 표시합니다. FALSE가 있으면 절대 다음 단계로 진행하지 마세요.",
+    files: [
+      { name: "01_수능최저미적용 전형_검증 완료.xlsx", desc: "의예과(지역교과)·기초차상위·농어촌·예체능", required: true },
+      { name: "02_학생부종합형 전형_검증 완료.xlsx", desc: "잠재역량 전형 (서류심사)", required: true },
+      { name: "03_수능최저적용 전형_검증 완료.xlsx", desc: "일반교과·지역교과", required: true },
+      { name: "04_면접고사 적용 전형_검증 완료.xlsx", desc: "잠재역량 2단계·의예과 면접", required: true },
+    ],
+    validateMode: "verify",
+    warning: "FALSE가 하나라도 있으면 원인 파악 후 팀장에게 즉시 보고하세요.",
+  },
+  {
+    id: 5, icon: "✅", title: "2중 검증",
+    subtitle: "최종 통합 검증 파일",
+    folder: "04_전형사정",
+    desc: "전 전형 합격구분·순위·전형총점의 최종 통합 검증 파일입니다. 사정회 전날까지 반드시 이상이 없어야 합니다.",
+    files: [
+      { name: "최종검증.xlsx (2026sinibhag...)", desc: "전 전형 통합 최종 검증 파일", required: true },
+    ],
+    validateMode: "verify",
+    warning: "이 파일에서 오류가 발견되면 사정회를 진행할 수 없습니다.",
+  },
+  {
+    id: 6, icon: "📋", title: "사정대장 등록",
+    subtitle: "시스템 업로드 및 재검증",
+    folder: "05_사정대장",
+    desc: "전형 유형별 사정대장 항목 파일을 입학 시스템에 업로드합니다. 업로드 후 반드시 시스템에서 재내려받아 업로드 오류를 확인하세요.",
+    files: [],
+    validateMode: "checklist",
+    checklist: [
+      { text: "교과형(수능최저 미적용) 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_교과형(최저미적용).xlsx" },
+      { text: "교과형(수능최저 적용) 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_교과형(최저적용).xlsx" },
+      { text: "면접형(일반 모집단위) 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_면접형(일반모집단위).xlsx" },
+      { text: "면접형(의예과) 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_면접형(의예과).xlsx" },
+      { text: "서류형(학생부종합) 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_서류형.xlsx" },
+      { text: "예체능형 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_예체능형.xlsx" },
+      { text: "지역교과(의예과) 사정대장 시스템 업로드 완료", hint: "전형사정대장항목관리등록_지역교과(의예과).xlsx" },
+      { text: "업로드 후 시스템에서 재내려받아 재검증 완료", hint: "업로드 오류 방지를 위한 필수 확인 절차" },
+    ],
+  },
+  {
+    id: 7, icon: "🎓", title: "사정회 · 합격자 발표",
+    subtitle: "최종 확정 및 발표",
+    folder: "06_사정회 / 07_합격자 발표",
+    desc: "사정위원회 개최 및 합격자 발표까지 진행합니다. 서명부 수령과 안내문 발송을 빠짐없이 확인하세요.",
+    files: [],
+    validateMode: "checklist",
+    checklist: [
+      { text: "1차 사정회 회의 자료 준비 및 배포", hint: "06_사정회 폴더 > 1차 회의 자료" },
+      { text: "1차 사정위원 서명부 수령·보관 (2025. 11. 11)", hint: "서명부(2025. 11. 11).hwp" },
+      { text: "2차 사정회 회의 자료 준비 및 배포", hint: "06_사정회 폴더 > 2차 회의 자료" },
+      { text: "2차 사정위원 서명부 수령·보관 (2025. 12. 12)", hint: "서명부(2025. 12. 12).hwp" },
+      { text: "최종 사정회 회의 자료 준비 및 배포", hint: "06_사정회 폴더 > 최종 회의 자료" },
+      { text: "최종 사정위원 서명부 수령·보관 (2026. 1. 12)", hint: "서명부(2026. 1. 12).hwp" },
+      { text: "합격자 가등록 안내문 발송 완료", hint: "07_합격자 발표 > 가등록 안내.hwp" },
+      { text: "농어촌학생 합격자 추가 서류 제출 안내문 발송", hint: "07_합격자 발표 > 농어촌 안내문.hwp" },
+      { text: "지역인재·지역교과 합격자 추가 서류 안내문 발송", hint: "07_합격자 발표 > 지역인재 안내문.hwp" },
+    ],
+  },
+];
+
+/* ════════════════════════════════════════════════════════
+   배점 테이블 데이터 (2026학년도 수시모집 요강 기준)
+════════════════════════════════════════════════════════ */
+
+// 공통/일반선택 과목 기준표
+// 배열 구조: [구분, min등급, max등급, std점수, des점수, spA점수, spS점수, art점수, voc점수]
+const COMMON_TABLE = [
+  [1,  1.00, 1.20, 800, 240, 320,   160, 80, 900],
+  [2,  1.21, 1.40, 799, 239, 319.5, 159, 79, 899],
+  [3,  1.41, 1.60, 798, 238, 319,   158, 78, 898],
+  [4,  1.61, 1.80, 797, 237, 318.5, 157, 77, 897],
+  [5,  1.81, 2.00, 796, 236, 318,   156, 76, 896],
+  [6,  2.01, 2.20, 794, 235, 317.5, 155, 75, 894],
+  [7,  2.21, 2.40, 792, 234, 317,   154, 74, 892],
+  [8,  2.41, 2.60, 790, 233, 316.5, 153, 73, 890],
+  [9,  2.61, 2.80, 788, 232, 316,   152, 72, 888],
+  [10, 2.81, 3.00, 786, 231, 315.5, 151, 71, 886],
+  [11, 3.01, 3.20, 783, 230, 315,   150, 70, 883],
+  [12, 3.21, 3.40, 780, 229, 314.5, 149, 69, 880],
+  [13, 3.41, 3.60, 777, 228, 314,   148, 68, 877],
+  [14, 3.61, 3.80, 774, 227, 313.5, 147, 67, 874],
+  [15, 3.81, 4.00, 770, 226, 313,   146, 66, 870],
+  [16, 4.01, 4.20, 766, 225, 312,   145, 65, 866],
+  [17, 4.21, 4.40, 762, 224, 311,   144, 64, 862],
+  [18, 4.41, 4.60, 758, 223, 310,   143, 63, 858],
+  [19, 4.61, 4.80, 754, 222, 309,   142, 62, 854],
+  [20, 4.81, 5.00, 750, 221, 308,   141, 61, 850],
+  [21, 5.01, 5.50, 740, 220, 306,   140, 60, 840],
+  [22, 5.51, 6.00, 730, 219, 304,   139, 59, 830],
+  [23, 6.01, 6.50, 720, 218, 302,   138, 58, 820],
+  [24, 6.51, 7.00, 710, 217, 300,   137, 57, 810],
+  [25, 7.01, 8.00, 680, 216, 297.5, 136, 56, 780],
+  [26, 8.01, 8.99, 650, 215, 295,   135, 55, 750],
+  [27, 9.00, 9.00, 0,   0,   0,     0,   0,  0  ],
+];
+// COMMON_TABLE 배열 내 전형별 컬럼 인덱스 (0-based)
+// 인덱스: 0=구분, 1=min, 2=max, 3=std/nrs, 4=des, 5=spA, 6=spS, 7=art, 8=voc
+const CT_COL = { std:3, nrs:3, des:4, spA:5, spS:6, art:7, voc:8 };
+
+// 진로선택 과목 배점표
+const CAREER_TABLE = {
+  std: { A:50,   B:49,   C:48  },
+  nrs: { A:50,   B:49,   C:48  },
+  des: { A:15,   B:14.5, C:14  },
+  spA: { A:20,   B:19.5, C:19  },
+  spS: { A:10,   B:9.5,  C:9   },
+  art: { A:5,    B:4.5,  C:4   },
+};
+
+// 출결상황 성적 기준표
+// 배열 구조: [결석일수min, 결석일수max, std점수, med점수, des점수, spA점수, spS점수, art점수]
+const ATTEND_TABLE = [
+  [0,   0,   100, 80, 30,   40,   20,   10  ],
+  [1,   1,   98,  70, 29.5, 39.5, 19.5, 9.5 ],
+  [2,   2,   96,  60, 29,   39,   19,   9   ],
+  [3,   3,   94,  50, 28.5, 38.5, 18.5, 8.5 ],
+  [4,   4,   92,  40, 28,   38,   18,   8   ],
+  [5,   5,   90,  30, 27.5, 37.5, 17.5, 7.5 ],
+  [6,   6,   88,  20, 27,   37,   17,   7   ],
+  [7,   7,   86,  10, 26.5, 36.5, 16.5, 6.5 ],
+  [8,   8,   84,  0,  26,   36,   16,   6   ],
+  [9,   9,   82,  0,  25.5, 35.5, 15.5, 5.5 ],
+  [10,  10,  80,  0,  25,   35,   15,   5   ],
+  [11,  15,  50,  0,  15,   20,   10,   4   ],
+  [16,  20,  20,  0,  6,    8,    4,    2   ],
+  [21,  999, 0,   0,  0,    0,    0,    0   ],
+];
+// ATTEND_TABLE 배열 내 전형별 컬럼 인덱스
+// 인덱스: 0=min일, 1=max일, 2=std/nrs/aut/voc, 3=med, 4=des, 5=spA, 6=spS, 7=art
+const AT_COL = { std:2, nrs:2, aut:2, med:3, des:4, spA:5, spS:6, art:7, voc:2 };
+
+// 전형 유형 목록
+const ATYPES = [
+  { id:'std', label:'학생부교과형 (일반/지역/농어촌/기초차상위)', formula:'table',  hasCareer:true  },
+  { id:'nrs', label:'간호학과 (이수단위 가중평균 반영)',            formula:'table',  hasCareer:true  },
+  { id:'aut', label:'자율전공학부 (이수단위 가중, 수식 산출)',       formula:'auto',   hasCareer:true  },
+  { id:'med', label:'의예과 지역교과형 (이수단위 가중, 수식 산출)', formula:'med',    hasCareer:true  },
+  { id:'des', label:'실기/실적형 - 디자인융합학부',                formula:'table',  hasCareer:true  },
+  { id:'spA', label:'실기/실적형 - 스포츠과학부 (예체능)',          formula:'table',  hasCareer:true  },
+  { id:'spS', label:'실기/실적형 - 스포츠과학부 (특기/경기실적)',   formula:'table',  hasCareer:true  },
+  { id:'art', label:'실기/실적형 - 예술학부 (음악/미술)',           formula:'table',  hasCareer:true  },
+  { id:'voc', label:'특성화고교졸업자 특별전형 (진로선택 미반영)',   formula:'table',  hasCareer:false },
+];
+
+/* ════════════════════════════════════════════════════════
+   배점 계산 핵심 함수
+════════════════════════════════════════════════════════ */
+
+// 공통/일반선택 배점표 룩업
+function lookupCommonScore(typeId, avg) {
+  var col = CT_COL[typeId];
+  if (col === undefined) return 0;
+  for (var i = 0; i < COMMON_TABLE.length; i++) {
+    var row = COMMON_TABLE[i];
+    if (avg >= row[1] && avg <= row[2]) return row[col];
+  }
+  return 0;
+}
+
+// 출결 배점표 룩업
+function lookupAttendScore(typeId, days) {
+  var col = AT_COL[typeId];
+  if (col === undefined) return 0;
+  for (var i = 0; i < ATTEND_TABLE.length; i++) {
+    var row = ATTEND_TABLE[i];
+    if (days >= row[0] && days <= row[1]) return row[col];
+  }
+  return 0;
+}
+
+// 메인 점수 계산 함수
+// 반환: { commonScore, careerScore, attendScore, total, note }
+function calcScore(typeId, gradeAvg, career1, career2, absenceDays, under60) {
+  var avg = parseFloat(gradeAvg) || 0;
+  var days = parseInt(absenceDays) || 0;
+  var c1 = career1 || "A";
+  var c2 = career2 || "A";
+  var commonScore = 0;
+  var careerScore = 0;
+  var attendScore = 0;
+  var note = "";
+
+  if (typeId === "aut") {
+    // 자율전공학부: 반영점수 = 100/석차등급평균 + 700
+    // 이수단위 합 60단위 미만이면 등급평균 +1 하향
+    var effAvg = avg;
+    if (under60) {
+      effAvg = Math.min(9, avg + 1);
+      note = "⚠️ 60단위 미만: 등급평균 " + avg.toFixed(2) + " → " + effAvg.toFixed(2) + " (1등급 하향 반영)";
+    }
+    commonScore = effAvg > 0 ? parseFloat(Math.min(800, 100 / effAvg + 700).toFixed(2)) : 0;
+    // 진로선택: 성취등급 → 환산등급(A=1.00, B=1.10, C=1.20) → 100/환산평균
+    var autGrade = { A:1.00, B:1.10, C:1.20 };
+    var g1 = autGrade[c1] || 1.00;
+    var g2 = autGrade[c2] || 1.00;
+    var careerAvg = (g1 + g2) / 2;
+    careerScore = careerAvg > 0 ? parseFloat((100 / careerAvg).toFixed(2)) : 0;
+    attendScore = lookupAttendScore("aut", days);
+
+  } else if (typeId === "med") {
+    // 의예과: 반영점수 = 100/석차등급평균 + 540
+    commonScore = avg > 0 ? parseFloat(Math.min(640, 100 / avg + 540).toFixed(2)) : 0;
+    // 진로선택: 성취등급 → 환산등급(A=1.00, B=4.00, C=8.00) → 80/환산평균
+    var medGrade = { A:1.00, B:4.00, C:8.00 };
+    var g1m = medGrade[c1] || 1.00;
+    var g2m = medGrade[c2] || 1.00;
+    var careerAvgM = (g1m + g2m) / 2;
+    careerScore = careerAvgM > 0 ? parseFloat((80 / careerAvgM).toFixed(2)) : 0;
+    attendScore = lookupAttendScore("med", days);
+
+  } else if (typeId === "voc") {
+    // 특성화고교졸업자: 진로선택 미반영
+    commonScore = lookupCommonScore("voc", avg);
+    careerScore = null; // 해당없음
+    attendScore = lookupAttendScore("voc", days);
+
+  } else {
+    // std, nrs, des, spA, spS, art: 배점표 룩업
+    commonScore = lookupCommonScore(typeId, avg);
+    var tbl = CAREER_TABLE[typeId];
+    if (tbl) {
+      careerScore = parseFloat(((tbl[c1] || 0) + (tbl[c2] || 0)).toFixed(2));
+    }
+    attendScore = lookupAttendScore(typeId, days);
+  }
+
+  var total = (commonScore || 0) + (careerScore || 0) + attendScore;
+  return { commonScore: commonScore, careerScore: careerScore, attendScore: attendScore, total: total, note: note };
+}
+
+/* ════════════════════════════════════════════════════════
+   Excel 분석 유틸리티
+════════════════════════════════════════════════════════ */
+const SYSTEM_SHEETS = new Set([
+  "배점","모집인원","평균성적","평균제외자","예체능평균",
+  "수능최저","Sheet1","Sheet1 (2)","참고사항","Sheet2",
+]);
+
+function readExcel(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = e => {
+      try {
+        const wb = XLSX.read(new Uint8Array(e.target.result), { type: "array", cellDates: true });
+        resolve(wb);
+      } catch (err) { reject(err); }
+    };
+    reader.onerror = reject;
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function analyzePreview(wb, requiredCols) {
+  const allData = [];
+  const missingCols = [];
+  wb.SheetNames.forEach(sn => {
+    if (SYSTEM_SHEETS.has(sn)) return;
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { defval: null });
+    if (!rows.length) return;
+    allData.push(...rows);
+    const cols = Object.keys(rows[0] || {});
+    (requiredCols || []).forEach(rc => { if (!cols.includes(rc)) missingCols.push(sn + ": " + rc); });
+  });
+  const typeCounts = {};
+  allData.forEach(r => {
+    const k = r["구분"] || r["구분값"] || null;
+    if (k) typeCounts[k] = (typeCounts[k] || 0) + 1;
+  });
+  const firstRow = allData[0] || {};
+  return {
+    totalRows: allData.length,
+    columns: Object.keys(firstRow),
+    sampleRows: allData.slice(0, 5),
+    missingCols,
+    typeCounts: Object.keys(typeCounts).length ? typeCounts : null,
+  };
+}
+
+function analyzeVerify(wb) {
+  const errors = [], passes = [];
+  let totalRows = 0;
+  wb.SheetNames.forEach(sn => {
+    if (SYSTEM_SHEETS.has(sn)) return;
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { defval: null });
+    if (!rows.length) return;
+    rows.forEach(row => {
+      if (!row["성명"] && !row["수험번호"]) return;
+      totalRows++;
+      const rowErrors = [];
+      Object.entries(row).forEach(([k, v]) => {
+        if (!k.includes("검증")) return;
+        if (k.includes("사정대장")) return;
+        if (v === false || v === 0 || v === "FALSE" || v === "false") rowErrors.push(k);
+      });
+      const obj = {
+        sheet: sn,
+        no: String(row["수험번호"] || "-"),
+        name: row["성명"] || "-",
+        dept: row["모집단위"] || "-",
+        type: row["전형구분"] || "-",
+        score: row["전형총점"] ?? row["전형총점2"] ?? "-",
+        sajeong: row["사정대장"] ?? "-",
+        pass: row["합격구분"] || row["합격유무"] || "-",
+        suneung: row["수능최저"] || "-",
+      };
+      if (rowErrors.length > 0) { obj.errFields = rowErrors; errors.push(obj); }
+      else passes.push(obj);
+    });
+  });
+  const passStats = {};
+  passes.forEach(r => { passStats[r.pass] = (passStats[r.pass] || 0) + 1; });
+  errors.forEach(r => { passStats[r.pass] = (passStats[r.pass] || 0) + 1; });
+  return { totalRows, errors, passes, passStats };
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: FileDropZone
+════════════════════════════════════════════════════════ */
+function FileDropZone({ onFiles, multiple }) {
+  const [dragging, setDragging] = useState(false);
+  const ref = useRef(null);
+  const onDrop = e => {
+    e.preventDefault(); setDragging(false);
+    const fs = Array.from(e.dataTransfer.files).filter(f => /\.(xlsx|xls|xlsm)$/i.test(f.name));
+    if (fs.length) onFiles(fs);
+  };
+  return (
+    <div
+      className={"border-2 border-dashed rounded-xl p-10 text-center cursor-pointer transition-all " + (dragging ? "border-blue-500 bg-blue-50" : "border-gray-300 bg-gray-50 hover:border-blue-400 hover:bg-blue-50")}
+      onDragOver={e => { e.preventDefault(); setDragging(true); }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={onDrop}
+      onClick={() => ref.current.click()}
+    >
+      <div className="text-5xl mb-3">📂</div>
+      <p className="text-gray-700 font-semibold text-lg">파일을 여기에 드래그하거나 클릭하여 선택</p>
+      <p className="text-gray-400 text-sm mt-2">.xlsx / .xls / .xlsm {multiple ? "— 여러 파일 동시 선택 가능" : ""}</p>
+      <input ref={ref} type="file" accept=".xlsx,.xls,.xlsm" multiple={multiple} className="hidden"
+        onChange={e => { if (e.target.files.length) onFiles(Array.from(e.target.files)); }} />
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: PassBadge
+════════════════════════════════════════════════════════ */
+function PassBadge({ val }) {
+  const cls = val === "최초합격" ? "bg-green-100 text-green-800" :
+              val === "예비순위" ? "bg-yellow-100 text-yellow-800" :
+              val === "전형제외" ? "bg-gray-100 text-gray-500" : "bg-blue-100 text-blue-800";
+  return <span className={"tag " + cls}>{val}</span>;
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: VerifyResult
+════════════════════════════════════════════════════════ */
+function VerifyResult({ result, warning }) {
+  const [tab, setTab] = useState("errors");
+  const [showAll, setShowAll] = useState(false);
+  if (!result) return null;
+  const { errors, passes, totalRows, passStats } = result;
+  const displayPasses = showAll ? passes : passes.slice(0, 10);
+  const ok = errors.length === 0;
+  return (
+    <div className="fade-in space-y-4">
+      <div className={"flex items-center gap-4 p-5 rounded-xl border-2 " + (ok ? "bg-green-50 border-green-400" : "bg-red-50 border-red-400")}>
+        <div className="text-5xl">{ok ? "✅" : "❌"}</div>
+        <div className="flex-1">
+          <p className={"text-xl font-black " + (ok ? "text-green-800" : "text-red-800")}>
+            {ok ? "모든 검증 통과! 다음 단계로 진행하세요." : "오류 " + errors.length + "건 발견 — 수정 후 재업로드하세요."}
+          </p>
+          <p className="text-gray-600 text-sm mt-1">전체 {totalRows.toLocaleString()}명 · 정상 {passes.length.toLocaleString()}건 · 오류 {errors.length}건</p>
+          {!ok && warning && <p className="text-red-700 text-sm font-semibold mt-2">⚠️ {warning}</p>}
+        </div>
+        <div className="flex gap-2 flex-wrap justify-end">
+          {Object.entries(passStats).map(([k, v]) => (
+            <div key={k} className="text-center bg-white rounded-lg px-3 py-2 border border-gray-200 shadow-sm">
+              <p className="text-lg font-black text-gray-800">{v.toLocaleString()}</p>
+              <PassBadge val={k} />
+            </div>
+          ))}
+        </div>
+      </div>
+      {passes.length > 0 && (
+        <div className="flex gap-1 border-b border-gray-200">
+          <button onClick={() => setTab("errors")} className={"px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-all " + (tab === "errors" ? "border-red-500 text-red-700" : "border-transparent text-gray-500 hover:text-gray-700")}>
+            ❌ 오류 ({errors.length}건)
+          </button>
+          <button onClick={() => setTab("passes")} className={"px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-all " + (tab === "passes" ? "border-green-500 text-green-700" : "border-transparent text-gray-500 hover:text-gray-700")}>
+            ✅ 정상 ({passes.length}건)
+          </button>
+        </div>
+      )}
+      {tab === "errors" && errors.length > 0 && (
+        <div className="overflow-x-auto rounded-xl border border-red-200">
+          <table className="w-full text-sm">
+            <thead><tr className="bg-red-50 text-red-800">
+              <th className="p-2 text-left whitespace-nowrap">시트</th>
+              <th className="p-2 text-left whitespace-nowrap">수험번호</th>
+              <th className="p-2 text-left whitespace-nowrap">성명</th>
+              <th className="p-2 text-left whitespace-nowrap">모집단위</th>
+              <th className="p-2 text-right whitespace-nowrap">전형총점</th>
+              <th className="p-2 text-right whitespace-nowrap">사정대장</th>
+              <th className="p-2 text-left whitespace-nowrap">합격구분</th>
+              <th className="p-2 text-left whitespace-nowrap">수능최저</th>
+              <th className="p-2 text-left whitespace-nowrap">오류 항목</th>
+            </tr></thead>
+            <tbody>
+              {errors.map((e, i) => (
+                <tr key={i} className="border-t border-red-100 bg-red-50 hover:bg-red-100">
+                  <td className="p-2 text-xs font-medium text-gray-600">{e.sheet}</td>
+                  <td className="p-2 font-mono text-xs">{e.no}</td>
+                  <td className="p-2 font-semibold">{e.name}</td>
+                  <td className="p-2 text-xs text-gray-600">{e.dept}</td>
+                  <td className="p-2 text-right font-mono">{typeof e.score === "number" ? e.score.toFixed(2) : e.score}</td>
+                  <td className="p-2 text-right font-mono">{typeof e.sajeong === "number" ? e.sajeong.toFixed(2) : e.sajeong}</td>
+                  <td className="p-2"><PassBadge val={e.pass} /></td>
+                  <td className="p-2 text-xs">{e.suneung !== "-" ? <span className={e.suneung === "미충족" ? "text-red-600 font-bold" : "text-green-600"}>{e.suneung}</span> : "-"}</td>
+                  <td className="p-2 text-red-600 text-xs">{(e.errFields || []).join(", ")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {tab === "errors" && errors.length === 0 && (
+        <div className="text-center py-10 text-green-600 font-semibold">오류가 없습니다 🎉</div>
+      )}
+      {tab === "passes" && (
+        <div>
+          <div className="overflow-x-auto rounded-xl border border-green-200">
+            <table className="w-full text-sm">
+              <thead><tr className="bg-green-50 text-green-800">
+                <th className="p-2 text-left">시트</th>
+                <th className="p-2 text-left">수험번호</th>
+                <th className="p-2 text-left">성명</th>
+                <th className="p-2 text-left">모집단위</th>
+                <th className="p-2 text-right">전형총점</th>
+                <th className="p-2 text-left">합격구분</th>
+                <th className="p-2 text-left">수능최저</th>
+              </tr></thead>
+              <tbody>
+                {displayPasses.map((r, i) => (
+                  <tr key={i} className="border-t border-green-100 hover:bg-green-50">
+                    <td className="p-2 text-xs text-gray-500">{r.sheet}</td>
+                    <td className="p-2 font-mono text-xs">{r.no}</td>
+                    <td className="p-2 font-medium">{r.name}</td>
+                    <td className="p-2 text-xs text-gray-600">{r.dept}</td>
+                    <td className="p-2 text-right font-mono text-xs">{typeof r.score === "number" ? r.score.toFixed(2) : r.score}</td>
+                    <td className="p-2"><PassBadge val={r.pass} /></td>
+                    <td className="p-2 text-xs">{r.suneung !== "-" ? <span className={r.suneung === "미충족" ? "text-red-500" : "text-green-600"}>{r.suneung}</span> : "-"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {passes.length > 10 && (
+            <button onClick={() => setShowAll(!showAll)} className="mt-2 text-sm text-blue-600 hover:underline">
+              {showAll ? "▲ 접기" : "▼ 전체 " + passes.length + "건 모두 보기"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: PreviewResult
+════════════════════════════════════════════════════════ */
+function PreviewResult({ result }) {
+  if (!result) return null;
+  const { totalRows, columns, sampleRows, missingCols, typeCounts } = result;
+  return (
+    <div className="fade-in space-y-4">
+      <div className={"flex items-center gap-4 p-5 rounded-xl border-2 " + (missingCols.length === 0 ? "bg-green-50 border-green-400" : "bg-yellow-50 border-yellow-400")}>
+        <div className="text-4xl">{missingCols.length === 0 ? "✅" : "⚠️"}</div>
+        <div>
+          <p className={"text-xl font-black " + (missingCols.length === 0 ? "text-green-800" : "text-yellow-800")}>
+            {missingCols.length === 0 ? "데이터 확인 완료 — 총 " + totalRows.toLocaleString() + "건" : "필수 컬럼 누락 — 파일을 확인하세요"}
+          </p>
+          {missingCols.length > 0 && <p className="text-sm text-yellow-700 mt-1">누락: {missingCols.join(", ")}</p>}
+        </div>
+      </div>
+      {typeCounts && (
+        <div>
+          <p className="font-semibold text-gray-700 mb-2">구분 코드별 인원</p>
+          <div className="flex flex-wrap gap-2">
+            {Object.entries(typeCounts).map(([k, v]) => (
+              <div key={k} className="bg-blue-50 border border-blue-200 rounded-lg px-4 py-2 text-center">
+                <p className="text-2xl font-black text-blue-700">{v}</p>
+                <p className="text-xs text-blue-600 font-medium">{k}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div>
+        <p className="font-semibold text-gray-700 mb-2">확인된 컬럼 ({columns.length}개)</p>
+        <div className="flex flex-wrap gap-1">
+          {columns.map((c, i) => <span key={i} className="px-2 py-1 bg-gray-100 text-gray-700 rounded text-xs">{c}</span>)}
+        </div>
+      </div>
+      {sampleRows.length > 0 && (
+        <div>
+          <p className="font-semibold text-gray-700 mb-2">미리보기 (상위 5건)</p>
+          <div className="overflow-x-auto rounded-xl border border-gray-200">
+            <table className="w-full text-xs">
+              <thead><tr className="bg-gray-50">{columns.slice(0, 8).map((c, i) => <th key={i} className="p-2 text-left text-gray-600 whitespace-nowrap">{c}</th>)}</tr></thead>
+              <tbody>
+                {sampleRows.map((r, i) => (
+                  <tr key={i} className="border-t border-gray-100">
+                    {columns.slice(0, 8).map((c, j) => <td key={j} className="p-2 whitespace-nowrap">{r[c] !== null ? String(r[c]).substring(0, 20) : "-"}</td>)}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: ChecklistPanel
+════════════════════════════════════════════════════════ */
+function ChecklistPanel({ items, checks, onToggle }) {
+  const done = items.filter((_, i) => checks[i]).length;
+  const pct = Math.round((done / items.length) * 100);
+  const allDone = done === items.length;
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <span className="font-semibold text-gray-700">{done} / {items.length} 완료</span>
+        <span className={"font-black text-lg " + (allDone ? "text-green-600" : "text-blue-600")}>{pct}%</span>
+      </div>
+      <div className="w-full bg-gray-200 rounded-full h-3">
+        <div className={"h-3 rounded-full progress-bar " + (allDone ? "bg-green-500" : "bg-blue-500")} style={{ width: pct + "%" }} />
+      </div>
+      <div className="space-y-2">
+        {items.map((item, i) => (
+          <div key={i}
+            className={"flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-all select-none " + (checks[i] ? "bg-green-50 border-green-300" : "bg-white border-gray-200 hover:border-blue-300 hover:bg-blue-50")}
+            onClick={() => onToggle(i)}
+          >
+            <span className={"text-2xl flex-none " + (checks[i] ? "text-green-500" : "text-gray-300")}>{checks[i] ? "☑" : "☐"}</span>
+            <div>
+              <p className={"font-medium text-sm " + (checks[i] ? "text-green-800 line-through" : "text-gray-800")}>{item.text}</p>
+              {item.hint && <p className="text-xs text-gray-400 mt-1">📄 {item.hint}</p>}
+            </div>
+          </div>
+        ))}
+      </div>
+      {allDone && (
+        <div className="bg-green-50 border-2 border-green-400 rounded-xl p-5 text-center fade-in">
+          <p className="text-3xl mb-1">🎉</p>
+          <p className="text-green-800 font-black text-xl">이 단계 완료!</p>
+          <p className="text-green-600 text-sm">다음 단계로 진행하세요.</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: StepContent
+════════════════════════════════════════════════════════ */
+function StepContent({ step, state, onUpdate }) {
+  const [loading, setLoading] = useState(false);
+  const [uploadedNames, setUploadedNames] = useState(state.uploadedNames || []);
+  const result = state.result || null;
+  const checks = state.checks || {};
+
+  const handleFiles = async files => {
+    setLoading(true);
+    try {
+      let finalResult = null;
+      if (step.validateMode === "preview") {
+        const allWb = [];
+        for (const f of files) { allWb.push(await readExcel(f)); }
+        const totalRows = allWb.reduce((acc, wb) => {
+          let r = 0;
+          wb.SheetNames.forEach(sn => { if (!SYSTEM_SHEETS.has(sn)) r += (XLSX.utils.sheet_to_json(wb.Sheets[sn], { defval: null }).length); });
+          return acc + r;
+        }, 0);
+        finalResult = analyzePreview(allWb[0], step.requiredCols);
+        finalResult.totalRows = totalRows;
+      } else if (step.validateMode === "verify") {
+        const combined = { errors: [], passes: [], totalRows: 0, passStats: {} };
+        for (const f of files) {
+          const wb = await readExcel(f);
+          const r = analyzeVerify(wb);
+          combined.errors.push(...r.errors);
+          combined.passes.push(...r.passes);
+          combined.totalRows += r.totalRows;
+          Object.entries(r.passStats).forEach(([k, v]) => { combined.passStats[k] = (combined.passStats[k] || 0) + v; });
+        }
+        finalResult = combined;
+      }
+      const names = files.map(f => f.name);
+      setUploadedNames(names);
+      onUpdate({ result: finalResult, uploadedNames: names });
+    } catch (err) {
+      onUpdate({ result: { error: "파일 읽기 실패: " + err.message } });
+    }
+    setLoading(false);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-blue-50 border border-blue-200 rounded-xl p-4">
+        <p className="text-blue-900 text-sm leading-relaxed">{step.desc}</p>
+      </div>
+      {step.warning && (
+        <div className="bg-red-50 border-l-4 border-red-500 rounded-r-xl p-4">
+          <p className="text-red-800 font-semibold text-sm">⚠️ {step.warning}</p>
+        </div>
+      )}
+      {step.files.length > 0 && (
+        <div>
+          <h3 className="font-bold text-gray-700 mb-3">📌 이 단계에서 필요한 파일</h3>
+          <div className="grid gap-2">
+            {step.files.map((f, i) => {
+              const uploaded = uploadedNames.some(n => n.replace(/[_\s]/g, "").toLowerCase().includes(f.name.split(".")[0].replace(/[_\s]/g, "").toLowerCase().substring(0, 8)));
+              return (
+                <div key={i} className={"flex items-center gap-3 p-3 rounded-xl border transition-all " + (uploaded ? "border-green-300 bg-green-50" : f.required ? "border-gray-200 bg-white" : "border-dashed border-gray-200 bg-gray-50")}>
+                  <span className="text-xl">{uploaded ? "✅" : f.required ? "📄" : "📎"}</span>
+                  <div className="flex-1">
+                    <p className="font-semibold text-sm text-gray-800">{f.name}</p>
+                    <p className="text-xs text-gray-500">{f.desc}</p>
+                  </div>
+                  {f.required && <span className="tag bg-red-100 text-red-700">필수</span>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {step.validateMode !== "checklist" && (
+        <div>
+          <h3 className="font-bold text-gray-700 mb-3">
+            {step.validateMode === "verify" ? "📤 파일 업로드 → 자동 검증 실행" : "📤 파일 업로드 → 데이터 확인"}
+          </h3>
+          {loading ? (
+            <div className="border-2 border-dashed border-blue-300 rounded-xl p-10 text-center bg-blue-50">
+              <div className="spin text-4xl inline-block mb-3">⚙️</div>
+              <p className="text-blue-700 font-semibold">Excel 파일 분석 중...</p>
+              <p className="text-blue-500 text-sm mt-1">잠시만 기다려 주세요</p>
+            </div>
+          ) : (
+            <FileDropZone onFiles={handleFiles} multiple={true} />
+          )}
+          {uploadedNames.length > 0 && !loading && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {uploadedNames.map((n, i) => <span key={i} className="tag bg-blue-100 text-blue-700 text-xs px-3 py-1">📄 {n}</span>)}
+            </div>
+          )}
+        </div>
+      )}
+      {result && result.error && (
+        <div className="bg-red-50 border border-red-300 rounded-xl p-4 text-red-700 font-medium">{result.error}</div>
+      )}
+      {result && !result.error && step.validateMode === "preview" && <PreviewResult result={result} />}
+      {result && !result.error && step.validateMode === "verify" && <VerifyResult result={result} warning={step.warning} />}
+      {step.validateMode === "checklist" && step.checklist && (
+        <ChecklistPanel
+          items={step.checklist}
+          checks={checks}
+          onToggle={i => { const nc = { ...checks, [i]: !checks[i] }; onUpdate({ checks: nc }); }}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: Calculator (교과전형 점수 계산기)
+════════════════════════════════════════════════════════ */
+function Calculator() {
+  const [typeId, setTypeId] = useState("std");
+  const [gradeAvg, setGradeAvg] = useState("");
+  const [career1, setCareer1] = useState("A");
+  const [career2, setCareer2] = useState("A");
+  const [absenceDays, setAbsenceDays] = useState("");
+  const [under60, setUnder60] = useState(false);
+  const [result, setResult] = useState(null);
+  const [errMsg, setErrMsg] = useState("");
+
+  const atype = ATYPES.find(a => a.id === typeId) || ATYPES[0];
+
+  const handleCalc = () => {
+    var avg = parseFloat(gradeAvg);
+    if (isNaN(avg) || avg < 1.00 || avg > 9.00) {
+      setErrMsg("석차등급 평균을 1.00~9.00 범위로 입력해주세요.");
+      return;
+    }
+    setErrMsg("");
+    var days = parseInt(absenceDays) || 0;
+    var res = calcScore(typeId, avg, career1, career2, days, under60);
+    setResult(res);
+  };
+
+  const handleReset = () => {
+    setGradeAvg(""); setCareer1("A"); setCareer2("A");
+    setAbsenceDays(""); setUnder60(false); setResult(null); setErrMsg("");
+  };
+
+  var resetResult = () => setResult(null);
+
+  return (
+    <div className="space-y-6 fade-in">
+      <div className="bg-blue-50 border border-blue-200 rounded-xl p-4">
+        <p className="text-blue-900 text-sm font-semibold">📌 2026학년도 수시모집 요강 기준 교과전형 학생부 점수 계산기입니다.</p>
+        <p className="text-blue-700 text-xs mt-1">자율전공학부·의예과는 수식 계산, 나머지 전형은 배점표 룩업 방식으로 산출합니다. 학교폭력 감점(-10) 및 실기/면접/서류 점수는 별도 합산하세요.</p>
+      </div>
+
+      <div className="grid gap-6" style={{gridTemplateColumns:"1fr 1fr"}}>
+        {/* 입력 패널 */}
+        <div className="bg-white border border-gray-200 rounded-2xl p-6 space-y-5">
+          <h3 className="font-bold text-gray-800 text-lg border-b border-gray-100 pb-3">① 입력값 설정</h3>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-2">전형 유형</label>
+            <select value={typeId} onChange={e => { setTypeId(e.target.value); resetResult(); }}
+              className="w-full border border-gray-300 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white">
+              {ATYPES.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">
+              석차등급 평균
+              {(typeId === "aut" || typeId === "med" || typeId === "nrs") &&
+                <span className="text-xs text-blue-600 font-normal ml-2">(이수단위 가중평균 적용)</span>}
+            </label>
+            <input type="number" step="0.01" min="1" max="9" value={gradeAvg}
+              onChange={e => { setGradeAvg(e.target.value); resetResult(); }}
+              placeholder="예: 2.35  (범위: 1.00 ~ 9.00)"
+              className="w-full border border-gray-300 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            {errMsg && <p className="text-red-600 text-xs mt-1">{errMsg}</p>}
+          </div>
+
+          {typeId === "aut" && (
+            <div className={"flex items-center gap-3 p-3 rounded-xl border cursor-pointer select-none " + (under60 ? "bg-orange-50 border-orange-300" : "bg-gray-50 border-gray-200")}
+              onClick={() => { setUnder60(v => !v); resetResult(); }}>
+              <span className={"text-2xl flex-none " + (under60 ? "text-orange-500" : "text-gray-300")}>{under60 ? "☑" : "☐"}</span>
+              <div>
+                <p className="text-sm font-semibold text-gray-800">반영교과목 이수단위 합 60단위 미만</p>
+                <p className="text-xs text-gray-500">체크 시 석차등급 평균에서 1등급 하향 반영</p>
+              </div>
+            </div>
+          )}
+
+          {atype.hasCareer && typeId !== "voc" && (
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                진로선택 성취등급 (2과목)
+                {(typeId === "aut" || typeId === "med") &&
+                  <span className="text-xs text-blue-600 font-normal ml-1">→ 환산 석차등급으로 변환</span>}
+              </label>
+              <div className="flex gap-3">
+                {[[career1, setCareer1], [career2, setCareer2]].map(([val, setter], idx) => (
+                  <div key={idx} className="flex-1">
+                    <p className="text-xs text-gray-500 mb-1">{idx + 1}번 과목</p>
+                    <div className="flex gap-1">
+                      {["A", "B", "C"].map(g => (
+                        <button key={g} onClick={() => { setter(g); resetResult(); }}
+                          className={"flex-1 py-2 rounded-lg text-sm font-bold border transition-all " + (
+                            val === g
+                              ? (g === "A" ? "bg-green-500 text-white border-green-500"
+                                : g === "B" ? "bg-blue-500 text-white border-blue-500"
+                                : "bg-orange-500 text-white border-orange-500")
+                              : "bg-white text-gray-600 border-gray-300 hover:border-gray-400"
+                          )}>
+                          {g}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {typeId === "aut" && <p className="text-xs text-gray-400 mt-2">자율전공학부: A=1.00등급, B=1.10등급, C=1.20등급 → 100÷환산평균</p>}
+              {typeId === "med" && <p className="text-xs text-gray-400 mt-2">의예과: A=1.00등급, B=4.00등급, C=8.00등급 → 80÷환산평균</p>}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">결석일수 (미인정/무단)</label>
+            <input type="number" step="1" min="0" value={absenceDays}
+              onChange={e => { setAbsenceDays(e.target.value); resetResult(); }}
+              placeholder="예: 3"
+              className="w-full border border-gray-300 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            <p className="text-xs text-gray-400 mt-1">결석일수 = 미인정 결석 + (미인정 지각+조퇴+결과일수의 합 ÷ 3)</p>
+          </div>
+
+          <div className="flex gap-3 pt-1">
+            <button onClick={handleCalc}
+              className="flex-1 py-3 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all text-sm shadow-md">
+              🧮 점수 계산
+            </button>
+            <button onClick={handleReset}
+              className="px-5 py-3 border border-gray-300 text-gray-600 font-medium rounded-xl hover:bg-gray-50 transition-all text-sm">
+              초기화
+            </button>
+          </div>
+        </div>
+
+        {/* 결과 패널 */}
+        <div className="bg-white border border-gray-200 rounded-2xl p-6">
+          <h3 className="font-bold text-gray-800 text-lg border-b border-gray-100 pb-3 mb-5">② 계산 결과</h3>
+          {!result ? (
+            <div className="flex flex-col items-center justify-center text-gray-300" style={{height:"260px"}}>
+              <div className="text-6xl mb-4">🧮</div>
+              <p className="text-gray-400 text-sm">입력값을 설정하고 계산 버튼을 누르세요</p>
+            </div>
+          ) : (
+            <div className="space-y-3 fade-in">
+              {result.note && (
+                <div className="bg-orange-50 border border-orange-300 rounded-xl p-3 text-orange-800 text-xs font-medium">
+                  {result.note}
+                </div>
+              )}
+              <div className="flex items-center justify-between p-4 rounded-xl border bg-blue-50 border-blue-200">
+                <div>
+                  <p className="text-xs text-blue-600 font-medium">교과 배점 (공통/일반선택)</p>
+                  {(typeId === "aut") && <p className="text-xs text-blue-400">100 ÷ {gradeAvg} + 700</p>}
+                  {(typeId === "med") && <p className="text-xs text-blue-400">100 ÷ {gradeAvg} + 540</p>}
+                </div>
+                <span className="text-2xl font-black text-blue-700">{typeof result.commonScore === "number" ? result.commonScore.toFixed(2) : "-"}</span>
+              </div>
+              <div className="flex items-center justify-between p-4 rounded-xl border bg-green-50 border-green-200">
+                <div>
+                  <p className="text-xs text-green-600 font-medium">진로선택 배점</p>
+                  {result.careerScore === null && <p className="text-xs text-gray-400">특성화고교: 해당없음</p>}
+                </div>
+                <span className="text-2xl font-black text-green-700">
+                  {result.careerScore === null ? "—" : result.careerScore.toFixed(2)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between p-4 rounded-xl border bg-purple-50 border-purple-200">
+                <p className="text-xs text-purple-600 font-medium">출결 배점</p>
+                <span className="text-2xl font-black text-purple-700">{result.attendScore.toFixed(2)}</span>
+              </div>
+              <div className="flex items-center justify-between p-5 rounded-xl border-2 bg-gray-900 border-gray-700 mt-2">
+                <div>
+                  <p className="text-white font-bold">학생부 합계</p>
+                  <p className="text-gray-400 text-xs">{ATYPES.filter(a=>a.id===typeId).map(a=>a.label.split("(")[0].trim())[0] || ""}</p>
+                </div>
+                <span className="text-3xl font-black text-yellow-400">{result.total.toFixed(2)}점</span>
+              </div>
+              <p className="text-xs text-gray-400 text-center">※ 학교폭력 감점(-10) 및 실기/면접/서류 점수는 별도 합산하세요.</p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   컴포넌트: ReferenceTables (배점 기준표)
+════════════════════════════════════════════════════════ */
+function ReferenceTables() {
+  const [tab, setTab] = useState("common");
+  const tabs = [
+    { id:"common", label:"📊 공통/일반선택 배점표" },
+    { id:"career", label:"🎯 진로선택 배점표" },
+    { id:"attend", label:"📅 출결상황 배점표" },
+  ];
+  return (
+    <div className="space-y-4 fade-in">
+      <div className="flex gap-1 border-b border-gray-200 mb-4">
+        {tabs.map(t => (
+          <button key={t.id} onClick={() => setTab(t.id)}
+            className={"px-4 py-2 text-sm font-semibold border-b-2 -mb-px transition-all " + (tab === t.id ? "border-blue-600 text-blue-700" : "border-transparent text-gray-500 hover:text-gray-700")}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "common" && (
+        <div>
+          <div className="overflow-x-auto rounded-xl border border-gray-200">
+            <table className="w-full text-xs text-center">
+              <thead>
+                <tr className="bg-gray-800 text-white text-center">
+                  <th className="p-2">구분</th>
+                  <th className="p-2">석차등급평균</th>
+                  <th className="p-2 bg-blue-900">학생부교과형<br/>(전모집단위)</th>
+                  <th className="p-2 bg-purple-900">디자인융합학부</th>
+                  <th className="p-2 bg-green-900">스포츠과학부<br/>(예체능)</th>
+                  <th className="p-2 bg-yellow-800">스포츠과학부<br/>(특기/경기실적)</th>
+                  <th className="p-2 bg-pink-900">예술학부<br/>(음악/미술)</th>
+                  <th className="p-2 bg-orange-900">특성화고<br/>졸업자</th>
+                </tr>
+              </thead>
+              <tbody>
+                {COMMON_TABLE.map((row, i) => (
+                  <tr key={i} className={i % 2 === 0 ? "bg-white" : "bg-gray-50"}>
+                    <td className="p-2 font-semibold text-gray-600">{row[0]}</td>
+                    <td className="p-2 text-gray-500">{row[1] === row[2] ? row[1].toFixed(2) : row[1].toFixed(2) + "~" + row[2].toFixed(2)}</td>
+                    <td className="p-2 font-bold text-blue-700">{row[3]}</td>
+                    <td className="p-2 font-bold text-purple-700">{row[4]}</td>
+                    <td className="p-2 font-bold text-green-700">{row[5]}</td>
+                    <td className="p-2 font-bold text-yellow-700">{row[6]}</td>
+                    <td className="p-2 font-bold text-pink-700">{row[7]}</td>
+                    <td className="p-2 font-bold text-orange-700">{row[8]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="mt-3 p-3 bg-yellow-50 border border-yellow-200 rounded-xl text-xs text-yellow-800">
+            <p className="font-bold mb-1">🔢 자율전공학부·의예과 별도 수식 적용</p>
+            <p>• 자율전공학부: 반영점수 = 100 ÷ 석차등급평균 + 700 &nbsp;(최대 800점, 이수단위 60단위 미만 시 등급 +1 하향)</p>
+            <p>• 의예과: 반영점수 = 100 ÷ 석차등급평균 + 540 &nbsp;(최대 640점)</p>
+          </div>
+        </div>
+      )}
+
+      {tab === "career" && (
+        <div className="space-y-4">
+          <div className="overflow-x-auto rounded-xl border border-gray-200">
+            <table className="w-full text-sm text-center">
+              <thead>
+                <tr className="bg-gray-800 text-white">
+                  <th className="p-3">성취등급</th>
+                  <th className="p-3 bg-blue-900">학생부교과형·간호학과<br/>(전모집단위)</th>
+                  <th className="p-3 bg-purple-900">디자인융합학부</th>
+                  <th className="p-3 bg-green-900">스포츠과학부<br/>(예체능)</th>
+                  <th className="p-3 bg-yellow-800">스포츠과학부<br/>(특기/경기실적)</th>
+                  <th className="p-3 bg-pink-900">예술학부<br/>(음악/미술)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {["A","B","C"].map((grade, i) => (
+                  <tr key={i} className={i % 2 === 0 ? "bg-white" : "bg-gray-50"}>
+                    <td className="p-3">
+                      <span className={"text-xl font-black " + (grade==="A"?"text-green-600":grade==="B"?"text-blue-600":"text-orange-600")}>{grade}</span>
+                    </td>
+                    <td className="p-3 font-bold text-blue-700">{CAREER_TABLE.std[grade]}</td>
+                    <td className="p-3 font-bold text-purple-700">{CAREER_TABLE.des[grade]}</td>
+                    <td className="p-3 font-bold text-green-700">{CAREER_TABLE.spA[grade]}</td>
+                    <td className="p-3 font-bold text-yellow-700">{CAREER_TABLE.spS[grade]}</td>
+                    <td className="p-3 font-bold text-pink-700">{CAREER_TABLE.art[grade]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="bg-yellow-50 border border-yellow-200 rounded-xl p-4">
+            <p className="font-bold text-yellow-800 text-sm mb-3">🔄 자율전공학부·의예과 진로선택 환산 방법</p>
+            <table className="w-full text-xs text-center border border-yellow-200 rounded-lg overflow-hidden">
+              <thead><tr className="bg-yellow-100">
+                <th className="p-2">구분</th><th className="p-2">A등급</th><th className="p-2">B등급</th><th className="p-2">C등급</th><th className="p-2">진로선택 반영점수 공식</th>
+              </tr></thead>
+              <tbody>
+                <tr className="bg-white"><td className="p-2 font-semibold">자율전공학부</td><td className="p-2">1.00등급</td><td className="p-2">1.10등급</td><td className="p-2">1.20등급</td><td className="p-2 font-mono">100 ÷ 환산석차등급평균</td></tr>
+                <tr className="bg-yellow-50"><td className="p-2 font-semibold">의예과</td><td className="p-2">1.00등급</td><td className="p-2">4.00등급</td><td className="p-2">8.00등급</td><td className="p-2 font-mono">80 ÷ 환산석차등급평균</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div className="bg-gray-50 border border-gray-200 rounded-xl p-4 text-xs text-gray-600">
+            <p className="font-semibold mb-1">📌 특성화고교졸업자</p>
+            <p>전 교과·전 과목을 석차등급으로 반영하며 <strong>진로선택 성취등급을 미반영</strong>합니다. (교과+출결 90%+10% 구성)</p>
+          </div>
+        </div>
+      )}
+
+      {tab === "attend" && (
+        <div>
+          <div className="overflow-x-auto rounded-xl border border-gray-200">
+            <table className="w-full text-xs text-center">
+              <thead>
+                <tr className="bg-gray-800 text-white">
+                  <th className="p-2">결석일수</th>
+                  <th className="p-2 bg-blue-900">학생부교과형<br/>(의예과 별도)</th>
+                  <th className="p-2 bg-red-900">의예과</th>
+                  <th className="p-2 bg-purple-900">디자인융합학부</th>
+                  <th className="p-2 bg-green-900">스포츠과학부<br/>(예체능)</th>
+                  <th className="p-2 bg-yellow-800">스포츠과학부<br/>(특기/경기실적)</th>
+                  <th className="p-2 bg-pink-900">예술학부<br/>(음악/미술)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ATTEND_TABLE.map((row, i) => {
+                  var label = row[0] === row[1] ? row[0] + "일" : row[1] === 999 ? row[0] + "일 이상" : row[0] + "일~" + row[1] + "일";
+                  return (
+                    <tr key={i} className={i % 2 === 0 ? "bg-white" : "bg-gray-50"}>
+                      <td className="p-2 font-semibold text-gray-700">{label}</td>
+                      <td className="p-2 font-bold text-blue-700">{row[2]}</td>
+                      <td className="p-2 font-bold text-red-700">{row[3]}</td>
+                      <td className="p-2 font-bold text-purple-700">{row[4]}</td>
+                      <td className="p-2 font-bold text-green-700">{row[5]}</td>
+                      <td className="p-2 font-bold text-yellow-700">{row[6]}</td>
+                      <td className="p-2 font-bold text-pink-700">{row[7]}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-800">
+            <p>• 미인정(무단/사고) 결석, 지각, 조퇴, 결과만 반영 — 질병·기타는 미반영</p>
+            <p className="mt-1">• 결석일수 산출 공식: <strong>미인정 결석일수 + (미인정 지각+조퇴+결과일수의 합 ÷ 3)</strong></p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════════════
+   메인 앱
+════════════════════════════════════════════════════════ */
+function App() {
+  const [mode, setMode] = useState("steps");
+  const [cur, setCur] = useState(1);
+  const [states, setStates] = useState({});
+
+  const upd = (id, data) => setStates(p => ({ ...p, [id]: { ...(p[id] || {}), ...data } }));
+
+  const getStatus = step => {
+    const s = states[step.id] || {};
+    if (step.validateMode === "checklist") {
+      const done = (step.checklist || []).filter((_, i) => (s.checks || {})[i]).length;
+      return done === (step.checklist || []).length && done > 0 ? "done" : done > 0 ? "partial" : "todo";
+    }
+    if (s.result && !s.result.error) {
+      if (s.result.errors && s.result.errors.length > 0) return "error";
+      if (s.result.missingCols && s.result.missingCols.length > 0) return "warn";
+      return "done";
+    }
+    return "todo";
+  };
+
+  const doneCount = STEPS.filter(s => getStatus(s) === "done").length;
+  const errCount = STEPS.filter(s => getStatus(s) === "error").length;
+  const pct = Math.round((doneCount / STEPS.length) * 100);
+
+  const statusColor = st => ({ done:"bg-green-500", error:"bg-red-500", warn:"bg-yellow-500", partial:"bg-blue-400", todo:"bg-gray-300" }[st] || "bg-gray-300");
+  const statusLabel = st => ({ done:"✓", error:"✗", warn:"!", partial:"…", todo:"" }[st] || "");
+
+  const MODES = [
+    { id:"steps", label:"📋 업무단계" },
+    { id:"calc",  label:"🧮 점수계산기" },
+    { id:"tables",label:"📊 배점표" },
+  ];
+
+  return (
+    <div className="min-h-screen bg-gray-100">
+      {/* ── 헤더 ── */}
+      <div style={{ background: "linear-gradient(135deg,#0f2d5c,#1d4ed8)" }} className="sticky top-0 z-50 shadow-lg">
+        <div className="max-w-screen-xl mx-auto px-6 py-4">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h1 className="text-white text-xl font-black tracking-tight">🎓 수시 전형 사정 자동화 시스템</h1>
+              <p className="text-blue-300 text-xs mt-0.5">입학관리팀 · 2026학년도 수시모집</p>
+            </div>
+            <div className="flex items-center gap-4">
+              {/* 모드 전환 탭 */}
+              <div className="flex gap-1 bg-blue-900 bg-opacity-50 rounded-xl p-1">
+                {MODES.map(m => (
+                  <button key={m.id} onClick={() => setMode(m.id)}
+                    className={"px-4 py-2 rounded-lg text-sm font-semibold transition-all " + (mode === m.id ? "bg-white text-blue-900 shadow" : "text-blue-200 hover:text-white")}>
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              {mode === "steps" && (
+                <div className="text-right">
+                  {errCount > 0 && <div className="bg-red-500 text-white px-3 py-1 rounded-full text-sm font-bold pulse mb-1">❌ 오류 {errCount}단계</div>}
+                  <p className="text-white text-2xl font-black">{pct}%</p>
+                  <p className="text-blue-300 text-xs">{doneCount}/{STEPS.length} 단계 완료</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {mode === "steps" && (
+            <>
+              <div className="bg-blue-900 rounded-full h-2 mb-3">
+                <div className="bg-green-400 h-2 rounded-full progress-bar" style={{ width: pct + "%" }} />
+              </div>
+              <div className="flex gap-2 overflow-x-auto pb-1">
+                {STEPS.map(step => {
+                  const st = getStatus(step);
+                  const isActive = cur === step.id;
+                  return (
+                    <button key={step.id} onClick={() => setCur(step.id)}
+                      className={"flex-none flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-semibold whitespace-nowrap transition-all " + (isActive ? "bg-white text-blue-900 shadow-lg" : st==="done" ? "bg-green-500 text-white" : st==="error" ? "bg-red-500 text-white" : st==="warn" ? "bg-yellow-500 text-white" : "bg-blue-800 bg-opacity-60 text-blue-200 hover:bg-blue-700")}>
+                      <span>{step.icon}</span>
+                      <span>STEP {step.id}</span>
+                      {st !== "todo" && <span className="font-black">{statusLabel(st)}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* ── 본문 ── */}
+      <div className="max-w-screen-xl mx-auto px-6 py-6">
+
+        {/* ── 업무단계 모드 ── */}
+        {mode === "steps" && (
+          <div className="flex gap-6">
+            {/* 좌측 사이드바 */}
+            <div className="w-72 flex-none space-y-4">
+              <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
+                <div className="px-5 py-4 border-b border-gray-100 bg-gray-50">
+                  <p className="font-bold text-gray-700">업무 단계 목록</p>
+                </div>
+                {STEPS.map(step => {
+                  const st = getStatus(step);
+                  const isActive = cur === step.id;
+                  return (
+                    <button key={step.id} onClick={() => setCur(step.id)}
+                      className={"w-full flex items-start gap-3 px-5 py-4 border-b border-gray-100 text-left transition-all hover:bg-blue-50 " + (isActive ? "step-btn-active" : "")}>
+                      <div className={"w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-black flex-none mt-0.5 " + statusColor(st) + (st==="todo" ? " text-gray-500" : "")}>
+                        {st === "todo" ? step.id : statusLabel(st) || step.id}
+                      </div>
+                      <div className="min-w-0">
+                        <p className={"text-sm font-semibold " + (isActive ? "text-blue-800" : "text-gray-700")}>{step.icon} {step.title}</p>
+                        <p className="text-xs text-gray-400 mt-0.5 truncate">{step.subtitle}</p>
+                        <p className="text-xs text-gray-300 mt-0.5 truncate">📁 {step.folder}</p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-5">
+                <p className="font-bold text-gray-700 mb-4">📊 전체 현황</p>
+                <div className="space-y-3">
+                  {[
+                    { label:"✅ 완료", val:doneCount + "단계", color:"text-green-600" },
+                    { label:"❌ 오류", val:errCount + "단계", color:errCount>0?"text-red-600":"text-gray-400" },
+                    { label:"⏳ 남은 단계", val:(STEPS.length-doneCount) + "단계", color:"text-blue-600" },
+                  ].map((item, i) => (
+                    <div key={i} className="flex justify-between items-center">
+                      <span className="text-sm text-gray-500">{item.label}</span>
+                      <span className={"text-sm font-black " + item.color}>{item.val}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-4 pt-4 border-t border-gray-100">
+                  <div className="w-full bg-gray-200 rounded-full h-2">
+                    <div className="bg-blue-500 h-2 rounded-full progress-bar" style={{ width: pct + "%" }} />
+                  </div>
+                  <p className="text-xs text-center text-gray-400 mt-1">{pct}% 완료</p>
+                </div>
+              </div>
+
+              <div className="bg-yellow-50 border border-yellow-200 rounded-2xl p-5">
+                <p className="font-bold text-yellow-800 mb-2">💡 사용 방법</p>
+                <ul className="text-xs text-yellow-700 space-y-1.5">
+                  <li>① 단계를 순서대로 진행하세요</li>
+                  <li>② 파일을 업로드하면 자동으로 검증합니다</li>
+                  <li>③ ❌ 오류가 있으면 수정 후 재업로드</li>
+                  <li>④ ✅ 완료 후 다음 단계로 이동하세요</li>
+                  <li>⑤ 🧮 점수계산기 탭에서 배점 확인 가능</li>
+                </ul>
+              </div>
+            </div>
+
+            {/* 우측 메인 */}
+            <div className="flex-1 min-w-0">
+              {STEPS.filter(s => s.id === cur).map(step => (
+                <div key={step.id} className="bg-white rounded-2xl shadow-sm border border-gray-200 fade-in overflow-hidden">
+                  <div className="px-8 py-6 border-b border-gray-100" style={{ background:"linear-gradient(135deg,#f0f7ff,#e8f2ff)" }}>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-4">
+                        <div className="text-5xl">{step.icon}</div>
+                        <div>
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className="tag bg-blue-600 text-white px-3 py-1">STEP {step.id}</span>
+                            <span className="text-xs text-gray-500">📁 {step.folder}</span>
+                          </div>
+                          <h2 className="text-2xl font-black text-gray-900">{step.title}</h2>
+                          <p className="text-gray-500 text-sm mt-1">{step.subtitle}</p>
+                        </div>
+                      </div>
+                      <div>
+                        {(() => {
+                          const st = getStatus(step);
+                          const map = { done:["✅ 완료","bg-green-100 text-green-800"], error:["❌ 오류 발생","bg-red-100 text-red-800"], warn:["⚠️ 확인 필요","bg-yellow-100 text-yellow-800"], partial:["🔵 진행 중","bg-blue-100 text-blue-800"], todo:["⚪ 대기","bg-gray-100 text-gray-600"] };
+                          const [label, cls] = map[st] || map.todo;
+                          return <span className={"tag " + cls + " text-sm px-4 py-2"}>{label}</span>;
+                        })()}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="p-8">
+                    <StepContent step={step} state={states[step.id] || {}} onUpdate={d => upd(step.id, d)} />
+                  </div>
+                  <div className="px-8 py-5 border-t border-gray-100 bg-gray-50 flex justify-between items-center">
+                    <button onClick={() => setCur(Math.max(1, cur-1))} disabled={cur===1}
+                      className="flex items-center gap-2 px-5 py-2.5 rounded-xl border border-gray-300 text-gray-600 text-sm font-semibold hover:bg-white disabled:opacity-40 transition-all">
+                      ← 이전 단계
+                    </button>
+                    <span className="text-xs text-gray-400">STEP {cur} / {STEPS.length}</span>
+                    <button onClick={() => setCur(Math.min(STEPS.length, cur+1))} disabled={cur===STEPS.length}
+                      className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-40 transition-all">
+                      다음 단계 →
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── 점수계산기 모드 ── */}
+        {mode === "calc" && (
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-8 fade-in">
+            <div className="mb-6 border-b border-gray-100 pb-5">
+              <h2 className="text-2xl font-black text-gray-900">🧮 교과전형 점수 계산기</h2>
+              <p className="text-gray-500 text-sm mt-1">2026학년도 수시모집 요강 기준 · 전형유형 선택 후 입력값을 넣으면 배점을 자동 계산합니다</p>
+            </div>
+            <Calculator />
+          </div>
+        )}
+
+        {/* ── 배점표 모드 ── */}
+        {mode === "tables" && (
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-8 fade-in">
+            <div className="mb-6 border-b border-gray-100 pb-5">
+              <h2 className="text-2xl font-black text-gray-900">📊 배점 기준표</h2>
+              <p className="text-gray-500 text-sm mt-1">2026학년도 수시모집 요강 기준 · 공통/일반선택, 진로선택, 출결상황 배점표</p>
+            </div>
+            <ReferenceTables />
+          </div>
+        )}
+      </div>
+
+      {/* 푸터 */}
+      <div className="text-center py-6 text-xs text-gray-400">
+        수시 전형 사정 자동화 시스템 · 입학관리팀 · 2026학년도 수시모집 · 배점 기준: 2026 수시모집 요강
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.render(<App />, document.getElementById("root"));
+</script>
+</body>
+</html>
